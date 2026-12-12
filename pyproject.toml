@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dtanx"
+version = "0.2.0"
+description = "Dynamic user equilibrium in departure times and splitting rates with a FIFO cell transmission model"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Sai Kiran Mayakuntla" }]
+requires-python = ">=3.8"
+dependencies = [
+    "numpy>=1.17",
+    "scipy>=1.3",
+    "networkx>=2.4",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/SaiKiran92/DTAnx"
+
+[tool.setuptools]
+packages = ["dtanx"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
