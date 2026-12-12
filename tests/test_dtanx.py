@@ -66,3 +66,35 @@ def test_logit_converges_below_bound():
     _, _, h = dtanx.solve_logit(net, 0.1, 60)
     it, res, gd, gt, bd, bt = h[-1]
     assert res < 1e-6 and gd <= bd and gt <= bt
+
+
+def _projection_point(net, iters=30):
+    r, p, _ = dtanx.solve(net, 1e-3, iters)
+    return r, p
+
+
+def test_lower_bounds_exact_on_used_and_below_limits():
+    """The lower bound equals the cost of used departures and lies below the cost that an
+    unused departure takes on when a little traffic is moved to it."""
+    from dtanx.model import load, costs, lower_bounds
+    net = dtanx.ziliaskopoulos()
+    r, p = _projection_point(net)
+    od = net.odpairs[0]
+    ld = load(net, r, p)
+    C = costs(net, ld, p, probe=0.0)[0][od]
+    lb = lower_bounds(net, ld, p)[net.origins[od[0]]][0, :net.Tm] - net.alpha * np.arange(net.Tm)
+    used = r[od] > 0
+    assert np.allclose(lb[used], C[used], atol=1e-9)
+    for tau in np.nonzero(~used)[0][::10]:
+        eta = 1e-7
+        r2 = {od: (1 - eta) * r[od] + eta * np.eye(net.Tm)[tau]}
+        c = costs(net, load(net, r2, p), p, probe=0.0)[0][od][tau]
+        assert lb[tau] <= c + 1e-6
+
+
+def test_certificate_and_msa():
+    net = dtanx.ziliaskopoulos()
+    r, p, h = dtanx.solve(net, 0, 40, method='msa')
+    assert h[-1, 1] < 0.2 * h[0, 1]
+    eps_dep, eps_turn = dtanx.certificate(net, r, p)
+    assert 0 <= eps_dep < 15 and eps_turn >= 0
