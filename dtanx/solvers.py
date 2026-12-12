@@ -1,4 +1,4 @@
-"""Equilibrium algorithms: projection, extragradient and logit iterations, gaps and bounds."""
+"""Equilibrium algorithms: projection, extragradient and successive averages, gaps and error bounds."""
 import numpy as np
 from .model import allowed_mask, costs, evaluate, initial_choices, load, lower_bounds
 
@@ -38,20 +38,27 @@ def tsc(net, ld, Cdep, r):
 
 # ----------------------------------------------------------------- solvers
 def proj_simplex(y, mask=None):
-    """Euclidean projection of rows of y onto the simplex (restricted to mask)."""
+    """Euclidean projection of rows of y onto the simplex (restricted to mask, a boolean array
+    of the shape of y or one row shared by all rows)."""
     y = np.atleast_2d(y).astype(float)
-    if mask is None:
-        mask = np.ones_like(y, bool)
     out = np.zeros_like(y)
-    for i in range(y.shape[0]):
-        m = mask[i]
-        v = y[i, m]
-        u = np.sort(v)[::-1]
-        css = np.cumsum(u) - 1
-        ind = np.arange(1, len(u) + 1)
-        rho = np.nonzero(u - css / ind > 0)[0][-1]
-        th = css[rho] / (rho + 1)
-        out[i, m] = np.maximum(v - th, 0)
+    if mask is None:
+        cols = np.ones(y.shape[1], bool)
+    else:
+        mask = np.asarray(mask, bool)
+        if mask.ndim == 2 and not (mask == mask[:1]).all():
+            for i in range(y.shape[0]):
+                out[i:i + 1] = proj_simplex(y[i:i + 1], mask[i])
+            return out
+        cols = mask if mask.ndim == 1 else mask[0]
+    v = y[:, cols]
+    u = -np.sort(-v, axis=1)
+    css = np.cumsum(u, axis=1) - 1
+    ind = np.arange(1, u.shape[1] + 1)
+    ok = u - css / ind > 0
+    rho = u.shape[1] - 1 - np.argmax(ok[:, ::-1], axis=1)
+    th = css[np.arange(len(u)), rho] / (rho + 1)
+    out[:, cols] = np.maximum(v - th[:, None], 0)
     return out
 
 
@@ -64,20 +71,21 @@ def step(net, r, p, Cdep, Cturn, lam):
         a = p[v] - lam * np.nan_to_num(Cturn[v], nan=0.0)
         new = np.zeros_like(a)
         for si in range(net.S):
-            new[:, si, :] = proj_simplex(a[:, si, :], np.repeat(mask[si][None], net.T, 0))
+            new[:, si, :] = proj_simplex(a[:, si, :], mask[si])
         p2[v] = new
     return r2, p2
 
 
-def solve(net, lam, iters, probe=1e-3, method='projection', r=None, p=None, log=None):
+def solve(net, lam, iters, probe=1e-3, method='projection', r=None, p=None, log=None, unused='probe'):
     """Projection, extragradient (method='extragradient') or successive averages
-    (method='msa', which ignores lam) method. Returns the final choices and the
-    history (iteration, G_dep, G_turn, total cost) of the iterates."""
+    (method='msa', which ignores lam) method. Unused choices are costed with a probe
+    (unused='probe') or by the lower bounds on their limit costs (unused='bound'). Returns the
+    final choices and the history (iteration, G_dep, G_turn, total cost) of the iterates."""
     if r is None:
         r, p = initial_choices(net)
     hist = []
     for it in range(iters):
-        ld, Cd, Ct = evaluate(net, r, p, probe)
+        ld, Cd, Ct = evaluate(net, r, p, probe, unused)
         g = gaps(net, r, p, ld, Cd, Ct)
         hist.append((it, *g, tsc(net, ld, Cd, r)))
         if log:
@@ -91,7 +99,7 @@ def solve(net, lam, iters, probe=1e-3, method='projection', r=None, p=None, log=
             p = {v: (1 - w) * p[v] + w * pb[v] for v in net.diverges}
         else:   # extragradient
             rh, ph = step(net, r, p, Cd, Ct, lam)
-            _, Cdh, Cth = evaluate(net, rh, ph, probe)
+            _, Cdh, Cth = evaluate(net, rh, ph, probe, unused)
             r, p = step(net, r, p, Cdh, Cth, lam)
     return r, p, np.array(hist)
 
@@ -110,14 +118,14 @@ def best_response(net, Cd, Ct):
     return r, p
 
 
-def certificate(net, r, p, min_flow=1e-6):
+def error_bound(net, r, p, min_flow=1e-6):
     """Largest average saving per traveller, in cost units, that switching would bring in any
     block that carries traffic: (eps_dep, eps_turn).
 
     Used choices are costed exactly, and unused ones by the lower bounds of lower_bounds, so
     the values bound the left side of the epsilon-DUE inequality for every admissible choice of
-    limit costs. Turning blocks that carry less than min_flow vehicles are left out: under logit
-    choice, traces of traffic of order 1e-12 near the end of the horizon would otherwise
+    limit costs. Turning blocks that carry less than min_flow vehicles are left out: traces of
+    traffic of order 1e-12, which averaging leaves near the end of the horizon, would otherwise
     dominate. Pass min_flow=0 to include every block with positive traffic."""
     ld = load(net, r, p)
     Cd, Ct, _ = costs(net, ld, p, probe=0.0)
@@ -149,71 +157,6 @@ def certificate(net, r, p, min_flow=1e-6):
     return tuple(eps)
 
 
-# ----------------------------------------------------------------- logit choice
-def softmax(x, mask=None):
-    """softmax(-x) over the last axis, restricted to mask."""
-    x = np.where(mask, x, np.inf) if mask is not None else x
-    z = np.exp(-(x - x.min(-1, keepdims=True)))
-    z = np.where(np.isfinite(x), z, 0.0)
-    return z / z.sum(-1, keepdims=True)
-
-
-def logit_map(net, Cd, Ct, theta):
-    """Lambda(u): logit proportions softmax(-theta * c) in every block."""
-    r = {od: softmax(theta * Cd[od]) for od in net.odpairs}
-    p = {}
-    for v in net.diverges:
-        mask = allowed_mask(net, v)
-        p[v] = softmax(theta * np.nan_to_num(Ct[v], nan=1e9), np.broadcast_to(mask, Ct[v].shape))
-    return r, p
-
-
 def flat(net, r, p):
     """Choice vector u as one array."""
     return np.concatenate([r[od] for od in net.odpairs] + [p[v].ravel() for v in net.diverges])
-
-
-def entropy(x):
-    x = x[x > 0]
-    return -(x * np.log(x)).sum()
-
-
-def gibbs_bounds(net, r, p, ld, Cd, Ct, theta):
-    """Bounds of the logit theorem on G_dep and G_turn: sum_B x_B H(u_B) / theta divided by
-    sum_B x_B min_B c. Valid at a logit equilibrium."""
-    num = sum(net.demand[od] * entropy(r[od]) for od in net.odpairs) / theta
-    den = sum(net.demand[od] * Cd[od].min() for od in net.odpairs)
-    bd = num / den
-    num = den = 0.0
-    for v in net.diverges:
-        k = net.inn[v][0]
-        ent = ld['entry'][k]; tot = ent.sum(1)
-        sh = np.where(tot[:, None] > 0, ent / np.where(tot[:, None] > 0, tot[:, None], 1), 0)
-        dflow = ld['exit'][k].T @ sh
-        C = np.where(allowed_mask(net, v)[None], Ct[v], np.inf)
-        for t in range(net.T):
-            for si in range(net.S):
-                if dflow[t, si] > 0:
-                    num += dflow[t, si] * entropy(p[v][t, si]) / theta
-                    den += dflow[t, si] * C[t, si].min()
-    return bd, (num / den if den > 0 else 0.0)
-
-
-def solve_logit(net, theta, iters, damping=1.0, probe=1e-3, r=None, p=None, log=None):
-    """Damped logit iteration u <- (1 - damping) u + damping * Lambda(u) from uniform choices.
-    Returns the final choices and the history (iteration, residual ||u - Lambda(u)||, G_dep,
-    G_turn, bound on G_dep, bound on G_turn)."""
-    if r is None:
-        r, p = initial_choices(net, mode='uniform')
-    hist = []
-    w = damping
-    for it in range(iters):
-        ld, Cd, Ct = evaluate(net, r, p, probe)
-        rL, pL = logit_map(net, Cd, Ct, theta)
-        res = np.linalg.norm(flat(net, r, p) - flat(net, rL, pL))
-        hist.append((it, res, *gaps(net, r, p, ld, Cd, Ct), *gibbs_bounds(net, r, p, ld, Cd, Ct, theta)))
-        if log:
-            log(hist[-1])
-        r = {od: (1 - w) * r[od] + w * rL[od] for od in net.odpairs}
-        p = {v: (1 - w) * p[v] + w * pL[v] for v in net.diverges}
-    return r, p, np.array(hist)

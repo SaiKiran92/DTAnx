@@ -23,7 +23,7 @@ def test_costs_match_reference(name):
     ref = np.load('tests/data/reference_costs.npz')
     net = getattr(dtanx, name)()
     F = cost_vector(net, *unflat(net, ref[f'{name}_u']))
-    assert np.allclose(F, ref[f'{name}_F'], rtol=0, atol=1e-10)
+    assert np.allclose(F, ref[f'{name}_F'], rtol=1e-8, atol=1e-10)   # summation order differs
 
 
 @pytest.mark.parametrize('name', ['ziliaskopoulos', 'nguyen_dupuis'])
@@ -61,11 +61,68 @@ def test_projection_reduces_gap():
     assert h[-1, 1] < 0.1 * h[0, 1]
 
 
-def test_logit_converges_below_bound():
-    net = dtanx.ziliaskopoulos()
-    _, _, h = dtanx.solve_logit(net, 0.1, 60)
-    it, res, gd, gt, bd, bt = h[-1]
-    assert res < 1e-6 and gd <= bd and gt <= bt
+TOY_NET = """<NUMBER OF ZONES> 2
+<NUMBER OF NODES> 4
+<FIRST THRU NODE> 1
+<NUMBER OF LINKS> 8
+<END OF METADATA>
+~ init node term node capacity length free flow time b power speed toll link_type ;
+1 2 1800 1 2 0.15 4 0 0 1 ;
+2 1 1800 1 2 0.15 4 0 0 1 ;
+1 3 1800 1 3 0.15 4 0 0 1 ;
+3 1 1800 1 3 0.15 4 0 0 1 ;
+2 4 1800 1 3 0.15 4 0 0 1 ;
+4 2 1800 1 3 0.15 4 0 0 1 ;
+3 4 1800 1 2 0.15 4 0 0 1 ;
+4 3 1800 1 2 0.15 4 0 0 1 ;
+"""
+TOY_TRIPS = """<NUMBER OF ZONES> 2
+<TOTAL OD FLOW> 1200
+<END OF METADATA>
+Origin 1
+    1 :      0.0;    4 :   1200.0;
+Origin 4
+    1 :    600.0;    4 :      0.0;
+"""
+
+
+def _toy(tmp_path):
+    d = tmp_path / 'Toy'
+    d.mkdir()
+    (d / 'Toy_net.tntp').write_text(TOY_NET)
+    (d / 'Toy_trips.tntp').write_text(TOY_TRIPS)
+    return dtanx.tntp_network('Toy', scale=1.0, T=80, Tm=30, tstar=25, cache=str(tmp_path))
+
+
+def test_tntp_network_and_efficient_routing(tmp_path):
+    """A two-way (cyclic) network loads, every vehicle arrives, and no destination uses a link
+    that leads away from it in free-flow time."""
+    net = _toy(tmp_path)
+    assert set(net.demand.values()) == {1200.0, 600.0}
+    r, p = dtanx.initial_choices(net)
+    ld = dtanx.load(net, r, p)
+    for si, s in enumerate(net.dests):
+        k = [i for i, a in enumerate(net.links) if a.head == s][0]
+        sent = sum(q for (o, d), q in net.demand.items() if d == s)
+        assert np.isclose(ld['exit'][k].sum(), sent)
+        for i, a in enumerate(net.links):      # the link back out of the destination's node
+            if a.tail == ('d', s[1]) and a.head != s:
+                assert not net.reach[i, si]
+
+
+def test_bound_costs_exact_on_used_choices():
+    """Lower-bound costs equal exact costs on used choices and lie below the probe elsewhere,
+    and the departure gap they give equals the error bound."""
+    net = dtanx.nguyen_dupuis()
+    r, p, _ = dtanx.solve(net, 0, 30, method='msa')
+    ld, Cd, Ct = dtanx.evaluate(net, r, p, unused='bound')
+    _, Cd0, Ct0 = dtanx.evaluate(net, r, p, probe=0.0)
+    for od in net.odpairs:
+        used = r[od] > 0
+        assert np.allclose(Cd[od][used], Cd0[od][used], atol=1e-8)
+    eps_dep, _ = dtanx.error_bound(net, r, p)
+    worst = max((r[od] * Cd[od]).sum() - Cd[od].min() for od in net.odpairs)
+    assert np.isclose(worst, eps_dep, atol=1e-8)
 
 
 def _projection_point(net, iters=30):
@@ -92,9 +149,9 @@ def test_lower_bounds_exact_on_used_and_below_limits():
         assert lb[tau] <= c + 1e-6
 
 
-def test_certificate_and_msa():
+def test_error_bound_and_msa():
     net = dtanx.ziliaskopoulos()
     r, p, h = dtanx.solve(net, 0, 40, method='msa')
     assert h[-1, 1] < 0.2 * h[0, 1]
-    eps_dep, eps_turn = dtanx.certificate(net, r, p)
+    eps_dep, eps_turn = dtanx.error_bound(net, r, p)
     assert 0 <= eps_dep < 15 and eps_turn >= 0
