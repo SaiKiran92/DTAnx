@@ -38,6 +38,8 @@ class Network:
     beta: float = 0.5
     gamma: float = 2.0
     M: float = None
+    routing: str = 'all'   # 'all': any link that can reach the destination; 'efficient': only
+                           # links that bring traffic strictly closer in free-flow time (Dial)
     out: dict = field(default_factory=dict)
     inn: dict = field(default_factory=dict)
 
@@ -49,9 +51,14 @@ class Network:
             self.inn.setdefault(l.head, []).append(k)
         self.nodes = sorted(set(self.out) | set(self.inn), key=str)
         self.S = len(self.dests)
-        # reachability: link k can reach dest s
+        # reach[k, s]: destination-s traffic may use link k
         self.reach = np.zeros((len(self.links), self.S), bool)
         for si, s in enumerate(self.dests):
+            if self.routing == 'efficient':
+                d = dist_to(self, s)
+                for k, l in enumerate(self.links):
+                    self.reach[k, si] = d.get(l.head, np.inf) < d.get(l.tail, np.inf)
+                continue
             ok = {s}
             changed = True
             while changed:
@@ -61,6 +68,7 @@ class Network:
                         self.reach[k, si] = True
                         if l.tail not in ok:
                             ok.add(l.tail); changed = True
+        self.order = [dest_order(self, si) for si in range(self.S)]
         self.diverges = [v for v in self.nodes if len(self.out.get(v, [])) > 1]
         self.odpairs = [(o, s) for (o, s) in self.demand]
 
@@ -71,6 +79,45 @@ class Network:
     @property
     def Psi_bar(self):
         return float(self.psi(self.T + self.M))
+
+
+def dist_to(net, s):
+    """Free-flow distance (cells, with a tiny length for origin queues) from every node to s."""
+    import heapq
+    d = {s: 0.0}
+    h = [(0.0, s)]
+    while h:
+        dv, v = heapq.heappop(h)
+        if dv > d.get(v, np.inf):
+            continue
+        for k in net.inn.get(v, []):
+            l = net.links[k]
+            nd = dv + max(l.n, 1e-6)
+            if nd < d.get(l.tail, np.inf):
+                d[l.tail] = nd
+                heapq.heappush(h, (nd, l.tail))
+    return d
+
+
+def dest_order(net, si):
+    """Links that destination-si traffic may use, in topological order."""
+    ks = [k for k in range(len(net.links)) if net.reach[k, si]]
+    succ = {k: [j for j in net.out.get(net.links[k].head, []) if net.reach[j, si]] for k in ks}
+    indeg = {k: 0 for k in ks}
+    for k in ks:
+        for j in succ[k]:
+            indeg[j] += 1
+    stack = [k for k in ks if indeg[k] == 0]
+    order = []
+    while stack:
+        k = stack.pop()
+        order.append(k)
+        for j in succ[k]:
+            indeg[j] -= 1
+            if indeg[j] == 0:
+                stack.append(j)
+    assert len(order) == len(ks), 'the links usable for a destination must not form a cycle'
+    return order
 
 
 # ----------------------------------------------------------------- choices
@@ -141,20 +188,23 @@ def load(net, r, p):
     head = np.zeros(L, int)                               # first cohort with rem>0
     dep = np.zeros((len(net.odpairs), T))
     send = np.zeros((L, T))                               # sending flow S[k, t]
+    etot = np.zeros((L, T))                               # total size of cohort tau
     for i, od in enumerate(net.odpairs):
         dep[i, :net.Tm] = net.demand[od] * r[od]
     sidx = {s: i for i, s in enumerate(net.dests)}
     big = 1e12
+    ok_ = np.array([net.origins[o] for o, _ in net.odpairs], int)
+    sk_ = np.array([sidx[s] for _, s in net.odpairs], int)
+    queues = [k for k, l in enumerate(net.links) if l.n == 0]
+    movers = np.array([l.n > 0 for l in net.links])
     for t in range(T):
         # departures enter origin queues
-        for i, (o, s) in enumerate(net.odpairs):
-            k = net.origins[o]
-            entry[k, t, sidx[s]] += dep[i, t]
-        for k, l in enumerate(net.links):
-            if l.n == 0:
-                e = entry[k, t].sum()
-                rem[k, t] += e
-                occ[k][0] += e
+        np.add.at(entry[:, t, :], (ok_, sk_), dep[:, t])
+        eq = entry[queues, t].sum(1)
+        rem[queues, t] += eq
+        etot[queues, t] += eq
+        for k, e in zip(queues, eq):
+            occ[k][0] += e
         # sending / receiving
         Ssend = np.zeros(L); Rrec = np.zeros(L)
         for k, l in enumerate(net.links):
@@ -167,26 +217,23 @@ def load(net, r, p):
                 Rrec[k] = min(l.Q, l.w * (l.N - occ[k][0]))
         send[:, t] = np.minimum(Ssend, big)
         # front-S composition of each link
-        def front(k, amt):
-            take = np.zeros(T)
-            need = amt
-            tau = head[k]
-            while need > 1e-15 and tau < T:
-                a = min(rem[k, tau], need)
-                take[tau] = a
-                need -= a
-                tau += 1
-            return take
         fronts = {}
         comp = {}
         for k in range(L):
             if Ssend[k] > 0:
-                tk = front(k, Ssend[k])
-                tot = entry[k].sum(axis=1)
-                with np.errstate(invalid='ignore', divide='ignore'):
-                    sh = np.where(tot[:, None] > 0, entry[k] / np.where(tot[:, None] > 0, tot[:, None], 1), 0)
+                tk = np.zeros(T)                       # front segment, cohort by cohort
+                need = Ssend[k]
+                tau = head[k]
+                while need > 1e-15 and tau < T:
+                    a = min(rem[k, tau], need)
+                    tk[tau] = a
+                    need -= a
+                    tau += 1
+                lo, hi = head[k], tau
+                tot = etot[k, lo:hi]
+                w = np.where(tot > 0, tk[lo:hi] / np.where(tot > 0, tot, 1), 0.0)
                 fronts[k] = tk
-                comp[k] = tk @ sh                      # destination amounts in front S
+                comp[k] = w @ entry[k, lo:hi]          # destination amounts in front S
         outflow = np.zeros(L)                          # theta*S of each link
         inflow = np.zeros((L, S))                      # destination inflow to each link
         for v in net.nodes:
@@ -239,17 +286,19 @@ def load(net, r, p):
             x = occ[k]
             y = np.zeros(l.n + 1)
             y[0] = inflow[k].sum()
-            for c in range(l.n - 1):
+            if l.n > 1:
                 if l.pq:
-                    y[c + 1] = x[c]
+                    y[1:l.n] = x[:-1]
                 else:
-                    y[c + 1] = min(min(x[c], l.Q), min(l.Q, l.w * (l.N - x[c + 1])))
+                    y[1:l.n] = np.minimum(np.minimum(x[:-1], l.Q), np.minimum(l.Q, l.w * (l.N - x[1:])))
             y[l.n] = outflow[k]
             occ[k] = x + y[:-1] - y[1:]
         for k, l in enumerate(net.links):
             if l.n > 0:
                 entry[k, t] += inflow[k]
-                rem[k, t] += inflow[k].sum()
+        ins = inflow.sum(1)
+        rem[movers, t] += ins[movers]
+        etot[movers, t] += ins[movers]
     return dict(entry=entry, exit=exitm, dep=dep, send=send)
 
 
@@ -297,28 +346,21 @@ def costs(net, ld, p, probe=1e-3):
     tt = np.arange(T)
     psi = net.psi(tt.astype(float))
     Pb = net.Psi_bar
-    V = np.full((L, T, S), np.nan)
-    # order links by topological order of heads (reverse)
-    order = topo_links(net)
-    U = {}
-    for k in reversed(order):
-        l = net.links[k]
-        v = l.head
-        Uv = np.zeros((T, S))
-        for si, s in enumerate(net.dests):
+    V = np.full((L, T, S), Pb)      # links that cannot carry destination-s traffic: Psi_bar
+    for si, s in enumerate(net.dests):
+        for k in reversed(net.order[si]):
+            v = net.links[k].head
             if v == s:
-                Uv[:, si] = psi
-            elif v in net.dests and len(net.out.get(v, [])) == 0:
-                Uv[:, si] = Pb
+                Uv = psi
             else:
-                outs = net.out[v]
-                if len(outs) == 1:
-                    Uv[:, si] = V[outs[0], :, si]
+                outs = [j for j in net.out[v] if net.reach[j, si]]
+                if len(net.out[v]) == 1:
+                    Uv = V[outs[0], :, si]
                 else:
-                    Uv[:, si] = (p[v][:, si, :] * np.stack([V[j, :, si] for j in outs], 1)).sum(1)
-        U[v] = Uv
-        z = Z[k]
-        V[k] = z @ Uv + (1 - z.sum(1))[:, None] * Pb
+                    jj = [net.out[v].index(j) for j in outs]
+                    Uv = sum(p[v][:, si, i] * V[j, :, si] for i, j in zip(jj, outs))
+            z = Z[k]
+            V[k, :, si] = z @ Uv + (1 - z.sum(1)) * Pb
     Cdep = {}
     for (o, s) in net.odpairs:
         k = net.origins[o]
@@ -326,26 +368,6 @@ def costs(net, ld, p, probe=1e-3):
         Cdep[(o, s)] = V[k, :net.Tm, si] - net.alpha * np.arange(net.Tm)
     Cturn = {v: np.stack([V[j] for j in net.out[v]], 2) for v in net.diverges}
     return Cdep, Cturn, V
-
-
-def topo_links(net):
-    # links sorted by longest free-flow distance from origins (DAG networks)
-    import itertools
-    indeg = {v: 0 for v in net.nodes}
-    for l in net.links:
-        indeg[l.head] += 1
-    order_nodes = []
-    stack = [v for v in net.nodes if indeg[v] == 0]
-    while stack:
-        v = stack.pop()
-        order_nodes.append(v)
-        for k in net.out.get(v, []):
-            h = net.links[k].head
-            indeg[h] -= 1
-            if indeg[h] == 0:
-                stack.append(h)
-    rank = {v: i for i, v in enumerate(order_nodes)}
-    return sorted(range(len(net.links)), key=lambda k: rank[net.links[k].tail])
 
 
 def lower_bounds(net, ld, p, tol=1e-9):
@@ -377,11 +399,9 @@ def lower_bounds(net, ld, p, tol=1e-9):
         zex = ld['exit'][k] / np.where(ent > 0, ent, 1)[:, None]
         Z.append((ent > 0, zex, zopt))
     LB = [np.full((net.S, T), Pb) for _ in net.links]
-    for k in reversed(topo_links(net)):
-        v = net.links[k].head
-        for si, s in enumerate(net.dests):
-            if not net.reach[k, si]:
-                continue
+    for si, s in enumerate(net.dests):
+        for k in reversed(net.order[si]):
+            v = net.links[k].head
             outs = net.out.get(v, [])
             if v == s:
                 W = psi
@@ -396,8 +416,24 @@ def lower_bounds(net, ld, p, tol=1e-9):
     return LB
 
 
-def evaluate(net, r, p, probe=1e-3):
-    """Load the network and compute all choice costs."""
+def evaluate(net, r, p, probe=1e-3, unused='probe'):
+    """Load the network and compute all choice costs. unused='probe' costs unused choices with
+    a probe of `probe` vehicles per step; unused='bound' uses the lower bounds of lower_bounds,
+    which equal the exact costs on used choices."""
     ld = load(net, r, p)
-    Cd, Ct, _ = costs(net, ld, p, probe)
+    if unused == 'bound':
+        Cd, Ct = bound_costs(net, ld, p)
+    else:
+        Cd, Ct, _ = costs(net, ld, p, probe)
     return ld, Cd, Ct
+
+
+def bound_costs(net, ld, p):
+    """Choice costs from lower_bounds, in the layout of costs()."""
+    LB = lower_bounds(net, ld, p)
+    Cd = {}
+    for (o, s) in net.odpairs:
+        si = net.dests.index(s)
+        Cd[(o, s)] = LB[net.origins[o]][si, :net.Tm] - net.alpha * np.arange(net.Tm)
+    Ct = {v: np.stack([LB[j].T for j in net.out[v]], 2) for v in net.diverges}
+    return Cd, Ct

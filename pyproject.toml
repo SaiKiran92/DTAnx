@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dtanx"
-version = "1.0.0"
-description = "Dynamic user equilibrium with link-level FIFO loading: projection, extragradient and logit algorithms"
+version = "1.1.0"
+description = "Dynamic user equilibrium with link-level FIFO loading: projection, extragradient and successive averages, with error bounds"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Sai Kiran Mayakuntla" }]
