@@ -140,6 +140,7 @@ def load(net, r, p):
     rem = np.zeros((L, T))                                # remaining of cohort tau
     head = np.zeros(L, int)                               # first cohort with rem>0
     dep = np.zeros((len(net.odpairs), T))
+    send = np.zeros((L, T))                               # sending flow S[k, t]
     for i, od in enumerate(net.odpairs):
         dep[i, :net.Tm] = net.demand[od] * r[od]
     sidx = {s: i for i, s in enumerate(net.dests)}
@@ -164,6 +165,7 @@ def load(net, r, p):
             else:
                 Ssend[k] = min(occ[k][-1], l.Q)
                 Rrec[k] = min(l.Q, l.w * (l.N - occ[k][0]))
+        send[:, t] = np.minimum(Ssend, big)
         # front-S composition of each link
         def front(k, amt):
             take = np.zeros(T)
@@ -248,7 +250,7 @@ def load(net, r, p):
             if l.n > 0:
                 entry[k, t] += inflow[k]
                 rem[k, t] += inflow[k].sum()
-    return dict(entry=entry, exit=exitm, dep=dep)
+    return dict(entry=entry, exit=exitm, dep=dep, send=send)
 
 
 def waterfill(Sv, pr, R):
@@ -344,6 +346,54 @@ def topo_links(net):
                 stack.append(h)
     rank = {v: i for i, v in enumerate(order_nodes)}
     return sorted(range(len(net.links)), key=lambda k: rank[net.links[k].tail])
+
+
+def lower_bounds(net, ld, p, tol=1e-9):
+    """LB[k][si, t]: a lower bound on every limit of the cost V of destination-si traffic in
+    cohort (k, t) as the choices approach the loaded point (the exact V for a nonempty cohort).
+
+    A nonempty cohort keeps its exit kernel in the limit. A vanishing parcel in an empty cohort
+    (k, t) can leave k in step t' only if t' >= t + n_k and the front segment reaches it,
+    X[t'-1] + S[t'] >= E[t-1], and it then leaves at most the share g/S (at most all of it if
+    S = 0). Letting it leave that early and that fast gives a cost that is no larger once the
+    downstream values are replaced by their largest nondecreasing minorant, which is at most
+    Psi_bar."""
+    T = net.T
+    tt = np.arange(T)
+    psi = net.psi(tt.astype(float))
+    Pb = net.Psi_bar
+    Z = []
+    for k, l in enumerate(net.links):
+        E = np.concatenate([[0.0], np.cumsum(ld['entry'][k].sum(1))])      # E[t] = entries before t
+        X = np.concatenate([[0.0], np.cumsum(ld['exit'][k].sum(0))])       # X[t] = exits before t
+        S = ld['send'][k]
+        share = np.where(S > 0, ld['exit'][k].sum(0) / np.where(S > 0, S, 1), 1.0)
+        front = (X[:T] + S)[None, :] >= (E[:T] - tol * np.maximum(1.0, E[:T]))[:, None]
+        front &= tt[None, :] >= (tt + l.n)[:, None]
+        keep = np.where(front, 1 - share[None, :], 1.0)                  # survival factor per step
+        alive = np.cumprod(np.concatenate([np.ones((T, 1)), keep[:, :-1]], 1), 1)
+        zopt = np.where(front, share[None, :], 0.0) * alive
+        ent = ld['entry'][k].sum(1)
+        zex = ld['exit'][k] / np.where(ent > 0, ent, 1)[:, None]
+        Z.append((ent > 0, zex, zopt))
+    LB = [np.full((net.S, T), Pb) for _ in net.links]
+    for k in reversed(topo_links(net)):
+        v = net.links[k].head
+        for si, s in enumerate(net.dests):
+            if not net.reach[k, si]:
+                continue
+            outs = net.out.get(v, [])
+            if v == s:
+                W = psi
+            elif len(outs) == 1:
+                W = LB[outs[0]][si]
+            else:
+                W = sum(p[v][:, si, jj] * LB[j][si] for jj, j in enumerate(outs) if net.reach[j, si])
+            nonempty, zex, zopt = Z[k]
+            Wup = np.minimum.accumulate(W[::-1])[::-1]    # largest nondecreasing minorant of W
+            LB[k][si] = np.where(nonempty, zex @ W + (1 - zex.sum(1)) * Pb,
+                                 zopt @ Wup + (1 - zopt.sum(1)) * Pb)
+    return LB
 
 
 def evaluate(net, r, p, probe=1e-3):
