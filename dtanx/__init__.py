@@ -1,14 +1,12 @@
-"""DTAnx: dynamic user equilibrium in departure times and splitting rates
-with a FIFO cell transmission model."""
-from . import networks
-from .fifo import FIFO_MODELS, F3Diverge, F3Link, F3Merge, F3Sink, F3Source
-from .simulation import Clock, Controller, Link, Network, Node, SimContext
-from .utils import Measures, get_measures, project_to_simplex, projected_step, solveqp
+"""DTAnx: dynamic user equilibrium with link-level FIFO loading.
 
-__version__ = '0.2.0'
+Code for the paper "Convergent algorithms for dynamic user equilibrium" (Mayakuntla, 2026).
+"""
+from .model import Link, Network, initial_choices, load, costs, evaluate
+from .solvers import gaps, solve, solve_logit, logit_map, gibbs_bounds, flat
+from .networks import nguyen_dupuis, ziliaskopoulos, single_queue
 
-__all__ = [
-    'networks', 'Controller', 'Network', 'Clock', 'SimContext', 'Link', 'Node',
-    'F3Link', 'F3Source', 'F3Sink', 'F3Merge', 'F3Diverge', 'FIFO_MODELS',
-    'Measures', 'get_measures', 'project_to_simplex', 'projected_step', 'solveqp',
-]
+__all__ = ['Link', 'Network', 'initial_choices', 'load', 'costs', 'evaluate', 'gaps', 'solve',
+           'solve_logit', 'logit_map', 'gibbs_bounds', 'flat', 'nguyen_dupuis', 'ziliaskopoulos',
+           'single_queue']
+__version__ = '1.0.0'

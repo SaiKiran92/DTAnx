@@ -1,81 +1,73 @@
 # DTAnx
 
-Computes a dynamic user equilibrium (DUE) for a multi-OD road network, in terms of both
-departure time choices and splitting rates at diverges. Network loading uses a cell
-transmission model that keeps first-in-first-out (FIFO) order across vehicle types; the
-equilibrium is found with a projected-gradient method on the experienced costs (travel
-time plus early/late arrival penalties).
+Dynamic user equilibrium (DUE) with departure-time and route choice, in discrete time, with
+first-in-first-out (FIFO) loading at the level of links. This is the code for the paper
+*Convergent algorithms for dynamic user equilibrium* (Mayakuntla, 2026). The notebooks
+reproduce every number, table and figure in it.
+
+Travellers choose a departure time and, at each diverge, an outgoing link for their destination.
+Loading uses the cell transmission model (or a point queue on any link). The package computes the
+costs of all choices by one backward recursion, and finds equilibria with three algorithms:
+projection, extragradient and the (damped) logit fixed-point iteration.
 
 ## Install
 
 ```bash
-pip install -e .            # numpy, scipy, networkx
-pip install -e ".[test]"    # plus pytest
+pip install -e .                 # numpy only
+pip install -e ".[notebooks]"    # plus matplotlib and jupyter
+pip install -e ".[test]"         # plus pytest
 ```
 
 ## Quick start
 
 ```python
-import numpy as np
-from dtanx import Controller, FIFO_MODELS
-from dtanx.networks import nguyen
+import dtanx
 
-np.random.seed(0)                                   # reproducible initial choices
-link_info, T, Tm, demands, cost_params = nguyen()   # Nguyen network, 2 origins x 2 destinations
-controller = Controller(link_info, T, Tm, FIFO_MODELS, demands, cost_params)
-dtchoices, srates = controller.calc_DUE(niter=30, learning_rate=1e-3, solver='projection',
-                                        print_iter_measures=True)
-print(controller.history[-1])    # Measures(dtc_change=..., ..., dtc_rel_gap=..., srate_rel_gap=...)
+net = dtanx.nguyen_dupuis()                                   # 26 links, 4 OD pairs
+r, p, hist = dtanx.solve(net, lam=1e-3, iters=200)           # projection method
+print(hist[-1])                                               # iteration, G_dep, G_turn, total cost
+
+r, p, hist = dtanx.solve_logit(net, theta=0.3, iters=300, damping=0.1)
+print(hist[-1])           # iteration, residual, G_dep, G_turn, bound on G_dep, bound on G_turn
 ```
 
-See `examples/nguyen.py` and `examples/nguyen_example.ipynb`.
+* `r[(o, s)]`: departure-time proportions of OD pair `(o, s)`, one per allowed departure step.
+* `p[v]`: turning proportions at diverge `v`, indexed by step, destination and outgoing link.
+* `G_dep`, `G_turn`: relative gaps, the average saving per traveller that switching to the
+  cheapest choice would bring, as a share of cost. They are zero at a DUE, and any run's gap
+  certifies its result.
+* `dtanx.evaluate(net, r, p)` returns the loading and the costs of all choices.
+* `method='extragradient'` in `solve` gives the extragradient method.
 
-### Inputs
+## Building a network
 
-* `link_info`: list of `[upnode, downnode, {'length', 'Q', 'w', 'N'}]` (cells, capacity per
-  step, backward-wave ratio, jam occupancy per cell). Every node must be a source (0 in,
-  1 out), sink (1 in, 0 out), diverge (1 in, >1 out) or merge (>1 in, 1 out).
-* `T`, `Tm`: simulation horizon and last allowed departure step.
-* `demands`: `{source: array of demand to each sink}`.
-* `cost_params`: `alpha` (value of time), `beta` / `gamma` (early / late arrival cost),
-  `tstar` (desired arrival time), all per sink, and `M` (penalty for not arriving).
+```python
+from dtanx import Link, Network
 
-### `calc_DUE` options
+links = [Link('o', 'a', 0),                 # origin queue: tail, head, cells (0 for the queue)
+         Link('a', 'b', 2), Link('a', 'c', 3),
+         Link('b', 'D', 1), Link('c', 'D', 1)]
+net = Network(links, origins={'o': 0}, dests=['D'], demand={('o', 'D'): 900.0},
+              T=60, Tm=40, tstar=30)
+```
 
-| option | meaning |
+`Link` also takes the capacity `Q`, jam occupancy `N`, backward wave ratio `w`, and `pq=True`
+for a point queue. `Network` takes the schedule cost parameters `alpha`, `beta`, `gamma` and the
+desired arrival step `tstar`.
+
+## Notebooks
+
+| Notebook | Reproduces |
 | --- | --- |
-| `solver='slsqp'` | original numerical QP solver for each projection (default, reproduces earlier results exactly) |
-| `solver='projection'` | exact closed-form projection onto the simplex; same updates to solver precision, about 2x faster per iteration overall |
-| `learning_rate` | a number, or a function of the iteration number for a step-size schedule |
-| `tol` | stop once both relative gaps fall below `tol` |
-| `out_file` | CSV of per-iteration measures (`None` for no file) |
+| `01_point_queue.ipynb` | the single point queue whose cost map is not monotone |
+| `02_projection_extragradient.ipynb` | the projection and extragradient runs (table and figure) |
+| `03_monotonicity.ipynb` | sampled violations of (pseudo)monotonicity, estimates of `L` and `kappa` |
+| `04_logit.ipynb` | the logit equilibria (table and figure) |
 
-The six measures, in order, are the RMS change in departure-time choices and in splitting
-rates, the mean relative gap of each, and the mean absolute gap of each. The gaps are zero
-at equilibrium.
+Notebooks 2 to 4 take several minutes each.
 
-On the Nguyen network, a step size of `1e-3` brings the departure-time relative gap 5 to 9
-times lower after 40 iterations than `1e-4` (tested at three demand levels); `3e-3` and above
-start to oscillate.
+## Version 1.0
 
-## Package layout
-
-* `dtanx/simulation.py`: `Controller` (DUE iterations), `Network`, `Clock`, base `Link` and `Node`
-* `dtanx/fifo.py`: FIFO cell transmission models (`F3Link`, `F3Source`, `F3Sink`, `F3Merge`, `F3Diverge`)
-* `dtanx/utils.py`: projections, convergence measures and helpers
-* `dtanx/networks.py`: the Nguyen test network
-
-## Tests
-
-```bash
-pytest
-```
-
-The tests include a regression check against results recorded with the original scripts
-(`tests/data/nguyen_original_seed0.npz`).
-
-## References
-
-1. Ukkusuri, S. V., Han, L., & Doan, K. (2012). Dynamic user equilibrium with a path based cell transmission model for general traffic networks. *Transportation Research Part B: Methodological*, 46(10), 1657-1684.
-2. Carey, M., Bar-Gera, H., Watling, D., & Balijepalli, C. (2014). Implementing first-in–first-out in the cell transmission model for networks. *Transportation Research Part B: Methodological*, 65, 105-118.
-3. Condat, L. (2016). Fast projection onto the simplex and the l1 ball. *Mathematical Programming*, 158, 575-585.
+Version 1.0 is a rewrite. The old `Controller` interface and its `solver` options are gone;
+`solve` and `solve_logit` replace `Controller.calc_DUE`. Loading now follows the paper's model
+exactly, so numbers differ from versions before 1.0.
